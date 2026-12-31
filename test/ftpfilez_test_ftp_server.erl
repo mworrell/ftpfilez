@@ -26,6 +26,7 @@
 -record(state, {
     listen_socket :: gen_tcp:socket(),
     acceptor :: pid(),
+    directories = #{<<"/">> => true, <<"/guest">> => true} :: #{binary() => true},
     files = #{} :: #{binary() => binary()},
     connections = #{} :: #{pid() => {gen_tcp:socket(), reference()}},
     total_connections = 0 :: non_neg_integer(),
@@ -97,6 +98,10 @@ handle_call(close_connections, _From, #state{connections = Connections} = State)
 handle_call({set_transfer_delay, Delay}, _From, State)
         when is_integer(Delay), Delay >= 0 ->
     {reply, ok, State#state{transfer_delay = Delay}};
+handle_call({mkdir, Path}, _From, #state{directories = Dirs} = State) ->
+    {reply, ok, State#state{directories = Dirs#{Path => true}}};
+handle_call({is_dir, Path}, _From, #state{directories = Dirs} = State) ->
+    {reply, maps:is_key(Path, Dirs), State};
 handle_call({put, Path, Data}, _From, #state{files = Files} = State) ->
     {reply, ok, State#state{files = Files#{Path => Data}}};
 handle_call({list, Dir}, _From, #state{files = Files} = State) ->
@@ -225,16 +230,28 @@ handle_command(Line, #{socket := Socket} = State) ->
             Username = maps:get(pending_user, State, <<"anonymous">>),
             gen_server:cast(maps:get(server, State), {authenticated, Username}),
             ok = reply(Socket, <<"230 User logged in">>),
-            {continue, State};
+            Home = case Username of
+                <<"guest">> -> <<"/guest">>;
+                _ -> <<"/">>
+            end,
+            {continue, State#{cwd => Home}};
         <<"PWD">> ->
             Cwd = maps:get(cwd, State),
             ok = reply(Socket, <<"257 \"", Cwd/binary, "\"">>),
             {continue, State};
         <<"CWD">> ->
             Cwd = resolve_path(maps:get(cwd, State), Argument),
-            ok = reply(Socket, <<"250 Directory changed">>),
-            {continue, State#{cwd => Cwd}};
+            case gen_server:call(maps:get(server, State), {is_dir, Cwd}) of
+                true ->
+                    ok = reply(Socket, <<"250 Directory changed">>),
+                    {continue, State#{cwd => Cwd}};
+                false ->
+                    ok = reply(Socket, <<"550 No such directory">>),
+                    {continue, State}
+            end;
         <<"MKD">> ->
+            Dir = resolve_path(maps:get(cwd, State), Argument),
+            ok = gen_server:call(maps:get(server, State), {mkdir, Dir}),
             ok = reply(Socket, <<"257 Directory created">>),
             {continue, State};
         <<"EPSV">> ->
