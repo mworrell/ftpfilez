@@ -11,6 +11,8 @@ e2e_test_() ->
         fun cleanup/1,
         [
             test_case(fun reuses_connection_for_file_operations/1),
+            test_case(fun directory_metadata/1),
+            test_case(fun stream_path_from_non_root_login/1),
             test_case(fun switches_username_without_reconnecting/1),
             test_case(fun reconnects_after_unexpected_close/1),
             test_case(fun closes_connection_after_idle_timeout/1),
@@ -77,6 +79,35 @@ reuses_connection_for_file_operations(Ctx) ->
     ?assertEqual(<<"alice">>, maps:get(username, Connection)),
     ?assertEqual(false, maps:get(tls, Connection)),
     ?assertNot(maps:is_key(password, Connection)).
+
+directory_metadata(#{port := Port} = Ctx) ->
+    Config = config(<<"alice">>),
+    Cfg = Config#{host => <<"127.0.0.1">>, port => Port},
+    Path = <<"/data/t~est.csv">>,
+    ok = ftpfilez:put(Config, url(Ctx, <<"data/t~est.csv">>), {data, <<"abc">>}),
+    ?assertEqual({ok, [<<"t~est.csv">>]}, ftpfilez_ftps:list(Cfg, <<"/data">>)),
+    ?assertMatch({ok, #{type := directory}}, ftpfilez_ftps:stat(Cfg, <<"/data">>)),
+    ?assertMatch({ok, #{type := regular, size := 3, mtime := <<"20261201120000">>}},
+        ftpfilez_ftps:stat(Cfg, Path)),
+    ?assertEqual({error, efnamena}, ftpfilez_ftps:stat(Cfg, <<"bad\r\nQUIT">>)),
+    ?assertEqual({error, epath}, ftpfilez_ftps:stat(Cfg, <<"/data/missing">>)).
+
+stream_path_from_non_root_login(#{port := Port} = Ctx) ->
+    %% Alice logs in at / and guest at /guest.
+    Guest = config(<<"guest">>),
+    Url = url(Ctx, <<"data/t~est.csv">>),
+    ok = ftpfilez:put(config(<<"alice">>), Url, {data, <<"absolute">>}),
+    ok = ftpfilez:put(Guest, Url, {data, <<"relative">>}),
+    Cfg = Guest#{host => <<"127.0.0.1">>, port => Port},
+    Path = <<"/data/t~est.csv">>,
+    ?assertEqual(<<"absolute">>, stream_data(fun ftpfilez_ftps:stream_path/3, Cfg, Path)),
+    ?assertEqual(<<"relative">>, stream_data(fun ftpfilez_ftps:stream/3, Cfg, Path)).
+
+stream_data(Stream, Cfg, Path) ->
+    Ref = make_ref(),
+    ok = Stream(Cfg, Path, {Ref, self()}),
+    receive {ftp, {Ref, stream_start, []}} -> ok after 1000 -> error(no_start) end,
+    receive_stream(Ref, []).
 
 switches_username_without_reconnecting(Ctx) ->
     Alice = config(<<"alice">>),

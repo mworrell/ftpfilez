@@ -120,3 +120,16 @@ and their compiler deprecation warnings (also emitted during Dialyzer's compile
 step). Dialyzer type analysis, other deprecation warnings, and undefined-function
 checks remain enabled. Removed FTP functions are not ignored. Omit the option or
 set it to `0` to restore the default checks.
+
+## Directory metadata and absolute paths
+
+Use `ftpfilez_ftps:list(Config, Directory)` for a directory listing and
+`ftpfilez_ftps:stat(Config, Path)` for file metadata. Config includes
+`host`, `port`, `username`, `password` and `tls`. With TLS enabled port 990
+uses implicit TLS. Other ports use explicit TLS.
+
+A successful file lookup returns `{ok, #{type => regular, size => Bytes,
+mtime => Timestamp}}` with the UTC MDTM timestamp as a binary. Directories
+return `{ok, #{type => directory}}`. The server must support SIZE and MDTM.
+Use `ftpfilez_ftps:stream_path(Config, Path, Callback)` to preserve an
+absolute path. It uses the same callback events as `ftpfilez:stream/3`.

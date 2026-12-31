@@ -26,6 +26,7 @@
 -record(state, {
     listen_socket :: gen_tcp:socket(),
     acceptor :: pid(),
+    directories = #{<<"/">> => true, <<"/guest">> => true} :: #{binary() => true},
     files = #{} :: #{binary() => binary()},
     connections = #{} :: #{pid() => {gen_tcp:socket(), reference()}},
     total_connections = 0 :: non_neg_integer(),
@@ -97,8 +98,15 @@ handle_call(close_connections, _From, #state{connections = Connections} = State)
 handle_call({set_transfer_delay, Delay}, _From, State)
         when is_integer(Delay), Delay >= 0 ->
     {reply, ok, State#state{transfer_delay = Delay}};
+handle_call({mkdir, Path}, _From, #state{directories = Dirs} = State) ->
+    {reply, ok, State#state{directories = Dirs#{Path => true}}};
+handle_call({is_dir, Path}, _From, #state{directories = Dirs} = State) ->
+    {reply, maps:is_key(Path, Dirs), State};
 handle_call({put, Path, Data}, _From, #state{files = Files} = State) ->
     {reply, ok, State#state{files = Files#{Path => Data}}};
+handle_call({list, Dir}, _From, #state{files = Files} = State) ->
+    Names = [[filename:basename(Path), "\r\n"] || Path <- maps:keys(Files), filename:dirname(Path) =:= Dir],
+    {reply, Names, State};
 handle_call({get, Path}, _From, #state{files = Files} = State) ->
     {reply, maps:find(Path, Files), State};
 handle_call({delete, Path}, _From, #state{files = Files} = State) ->
@@ -222,16 +230,28 @@ handle_command(Line, #{socket := Socket} = State) ->
             Username = maps:get(pending_user, State, <<"anonymous">>),
             gen_server:cast(maps:get(server, State), {authenticated, Username}),
             ok = reply(Socket, <<"230 User logged in">>),
-            {continue, State};
+            Home = case Username of
+                <<"guest">> -> <<"/guest">>;
+                _ -> <<"/">>
+            end,
+            {continue, State#{cwd => Home}};
         <<"PWD">> ->
             Cwd = maps:get(cwd, State),
             ok = reply(Socket, <<"257 \"", Cwd/binary, "\"">>),
             {continue, State};
         <<"CWD">> ->
             Cwd = resolve_path(maps:get(cwd, State), Argument),
-            ok = reply(Socket, <<"250 Directory changed">>),
-            {continue, State#{cwd => Cwd}};
+            case gen_server:call(maps:get(server, State), {is_dir, Cwd}) of
+                true ->
+                    ok = reply(Socket, <<"250 Directory changed">>),
+                    {continue, State#{cwd => Cwd}};
+                false ->
+                    ok = reply(Socket, <<"550 No such directory">>),
+                    {continue, State}
+            end;
         <<"MKD">> ->
+            Dir = resolve_path(maps:get(cwd, State), Argument),
+            ok = gen_server:call(maps:get(server, State), {mkdir, Dir}),
             ok = reply(Socket, <<"257 Directory created">>),
             {continue, State};
         <<"EPSV">> ->
@@ -240,6 +260,20 @@ handle_command(Line, #{socket := Socket} = State) ->
             open_passive(pasv, State);
         <<"STOR">> ->
             store(Argument, State);
+        <<"NLST">> ->
+            Dir = resolve_path(maps:get(cwd, State), Argument),
+            Names = gen_server:call(maps:get(server, State), {list, Dir}),
+            send_data({ok, Names}, State);
+        <<"SIZE">> ->
+            Path = resolve_path(maps:get(cwd, State), Argument),
+            case gen_server:call(maps:get(server, State), {get, Path}) of
+                {ok, Data} -> reply(Socket, <<"213 ", (integer_to_binary(byte_size(Data)))/binary>>);
+                error -> reply(Socket, <<"550 Not a file">>)
+            end,
+            {continue, State};
+        <<"MDTM">> ->
+            ok = reply(Socket, <<"213 20261201120000">>),
+            {continue, State};
         <<"RETR">> ->
             retrieve(Argument, State);
         <<"DELE">> ->
@@ -309,10 +343,13 @@ store(_Argument, #{socket := Socket} = State) ->
     ok = reply(Socket, <<"425 Use PASV first">>),
     {continue, State}.
 
-retrieve(Argument, #{server := Server, socket := Socket, passive := ListenSocket} = State)
-        when is_port(ListenSocket) ->
+retrieve(Argument, #{server := Server} = State) ->
     Path = resolve_path(maps:get(cwd, State), Argument),
-    case gen_server:call(Server, {get, Path}) of
+    send_data(gen_server:call(Server, {get, Path}), State).
+
+send_data(Result, #{server := Server, socket := Socket, passive := ListenSocket} = State)
+        when is_port(ListenSocket) ->
+    case Result of
         {ok, Data} ->
             ok = reply(Socket, <<"150 Opening data connection">>),
             {ok, DataSocket} = gen_tcp:accept(ListenSocket),
@@ -330,7 +367,7 @@ retrieve(Argument, #{server := Server, socket := Socket, passive := ListenSocket
     end,
     gen_tcp:close(ListenSocket),
     {continue, State#{passive => undefined}};
-retrieve(_Argument, #{socket := Socket} = State) ->
+send_data(_Result, #{socket := Socket} = State) ->
     ok = reply(Socket, <<"425 Use PASV first">>),
     {continue, State}.
 
