@@ -22,6 +22,9 @@
 
 -export([
     list/1,
+    list/2,
+    stat/2,
+    stream_path/3,
     upload/3,
     mkdir/2,
     download/2,
@@ -62,6 +65,59 @@ list(Cfg) ->
         parse_dir(ftp:nlist(Pid))
     end,
     do_ftp(Cfg, Fun).
+
+%% @doc List a remote directory without changing the pool's base directory.
+%% Results may be basenames or paths, depending on the server's NLST format.
+-spec list(config(), binary()) -> {ok, [binary()]} | {error, term()}.
+list(Cfg, Directory) ->
+    do_ftp(Cfg, fun(Pid) ->
+        case ftp:nlist(Pid, to_list(Directory)) of
+            {ok, Names} ->
+                Lines = binary:split(list_to_binary(Names), [<<"\r">>, <<"\n">>], [global, trim_all]),
+                {ok, Lines -- [<<".">>, <<"..">>]};
+            Error -> Error
+        end
+    end).
+
+%% @doc Read file size in bytes and the UTC MDTM timestamp, or identify
+%% a directory. Requires binary transfer mode and SIZE/MDTM support.
+-spec stat(config(), binary()) -> {ok, map()} | {error, term()}.
+stat(Cfg, Path) ->
+    case binary:match(Path, [<<0>>, <<"\r">>, <<"\n">>]) of
+        nomatch -> do_ftp(Cfg, fun(Pid) -> file_info(Pid, Path) end);
+        _ -> {error, efnamena}
+    end.
+
+file_info(Pid, Path) ->
+    case ftp:type(Pid, binary) of
+        ok ->
+            case metadata(Pid, <<"SIZE ">>, Path) of
+                {ok, Bytes} ->
+                    case metadata(Pid, <<"MDTM ">>, Path) of
+                        {ok, Modified} ->
+                            try
+                                {ok, #{type => regular, size => binary_to_integer(Bytes), mtime => Modified}}
+                            catch error:badarg -> {error, invalid_size} end;
+                        Error -> Error
+                    end;
+                {error, epath} ->
+                    case ftp:cd(Pid, to_list(Path)) of
+                        ok -> {ok, #{type => directory}};
+                        Error -> Error
+                    end;
+                Error -> Error
+            end;
+        Error -> Error
+    end.
+
+metadata(Pid, Command, Path) ->
+    %% OTP formats raw quote commands with io_lib:format/2.
+    Escaped = binary:replace(Path, <<"~">>, <<"~~">>, [global]),
+    case ftp:quote(Pid, to_list(<<Command/binary, Escaped/binary>>)) of
+        ["213 " ++ Value] -> {ok, list_to_binary(Value)};
+        ["550 " ++ _] -> {error, epath};
+        _ -> {error, metadata_unavailable}
+    end.
 
 -spec upload(Config, Filename, Data) -> Result when
     Config :: config(),
@@ -134,9 +190,15 @@ download(Cfg, Filename) ->
     StreamFun :: ftpfilez:stream_fun() | {any(), pid()},
     Result :: ok | {error, term()}.
 stream(Cfg, Filename, StreamFun) ->
+    {Directory, Basename} = split_filename(to_bin(Filename)),
+    stream_path(Cfg, join(Directory ++ [ Basename ]), StreamFun).
+
+%% @doc Stream a path verbatim, preserving an absolute server path.
+-spec stream_path(config(), binary(), ftpfilez:stream_fun() | {any(), pid()}) ->
+    ok | {error, term()}.
+stream_path(Cfg, Path, StreamFun) ->
     Fun = fun(Pid, Relay) ->
-        {Directory, Basename} = split_filename(to_bin(Filename)),
-        Path = join(Directory ++ [ Basename ]),
+        ok = ftp:type(Pid, binary),
         case ftp:recv_chunk_start(Pid, to_list(Path)) of
             ok ->
                 Relay(stream_start),

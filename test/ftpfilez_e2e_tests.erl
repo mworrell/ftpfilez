@@ -11,6 +11,7 @@ e2e_test_() ->
         fun cleanup/1,
         [
             test_case(fun reuses_connection_for_file_operations/1),
+            test_case(fun directory_metadata/1),
             test_case(fun switches_username_without_reconnecting/1),
             test_case(fun reconnects_after_unexpected_close/1),
             test_case(fun closes_connection_after_idle_timeout/1),
@@ -77,6 +78,21 @@ reuses_connection_for_file_operations(Ctx) ->
     ?assertEqual(<<"alice">>, maps:get(username, Connection)),
     ?assertEqual(false, maps:get(tls, Connection)),
     ?assertNot(maps:is_key(password, Connection)).
+
+directory_metadata(#{port := Port} = Ctx) ->
+    Config = config(<<"alice">>),
+    Cfg = Config#{host => <<"127.0.0.1">>, port => Port},
+    Path = <<"/data/t~est.csv">>,
+    ok = ftpfilez:put(Config, url(Ctx, <<"data/t~est.csv">>), {data, <<"abc">>}),
+    ?assertEqual({ok, [<<"t~est.csv">>]}, ftpfilez_ftps:list(Cfg, <<"/data">>)),
+    ?assertMatch({ok, #{type := directory}}, ftpfilez_ftps:stat(Cfg, <<"/data">>)),
+    ?assertMatch({ok, #{type := regular, size := 3, mtime := <<"20261201120000">>}},
+        ftpfilez_ftps:stat(Cfg, Path)),
+    ?assertEqual({error, efnamena}, ftpfilez_ftps:stat(Cfg, <<"bad\r\nQUIT">>)),
+    Ref = make_ref(),
+    ok = ftpfilez_ftps:stream_path(Cfg, Path, {Ref, self()}),
+    receive {ftp, {Ref, stream_start, []}} -> ok after 1000 -> error(no_start) end,
+    ?assertEqual(<<"abc">>, receive_stream(Ref, [])).
 
 switches_username_without_reconnecting(Ctx) ->
     Alice = config(<<"alice">>),

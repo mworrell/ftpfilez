@@ -4,6 +4,7 @@ case os:getenv("FTPFILEZ_ALLOW_DEPRECATED_FTP") of
     "1" ->
         FtpFunctions = [
             {cd, 2}, {close, 1}, {delete, 2}, {mkdir, 2}, {nlist, 1},
+            {nlist, 2}, {quote, 2}, {type, 2},
             {open, 2}, {pwd, 1}, {recv_bin, 2}, {recv_chunk, 1},
             {recv_chunk_start, 2}, {send_bin, 3}, {send_chunk, 2},
             {send_chunk_end, 1}, {send_chunk_start, 2}, {user, 3}
